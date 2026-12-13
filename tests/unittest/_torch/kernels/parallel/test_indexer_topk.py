@@ -1022,6 +1022,23 @@ def test_cute_dsl_topk_decode_wide_tied_row():
 
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="CuTE DSL not available")
 @skip_pre_blackwell
+def test_cute_dsl_topk_truncate_rejects_buffer_sized_top_k():
+    """TRUNCATE needs more than top_k retained candidates once rows can overflow the buffer."""
+    import cutlass
+
+    from tensorrt_llm._torch.kernels.blackwell.top_k.filtered_top_k_decode_varlen import (
+        FilteredTopKKernelVarlenDecode,
+    )
+
+    # At 4 CTAs per SM, fp32 rows of 16384 columns get 8192 candidate slots.
+    with pytest.raises(ValueError, match="TRUNCATE"):
+        FilteredTopKKernelVarlenDecode(
+            cutlass.Float32, 16384, 8192, large_occupancy=True, overflow_policy="TRUNCATE"
+        )
+
+
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="CuTE DSL not available")
+@skip_pre_blackwell
 @pytest.mark.parametrize("top_k", [1023, 2047, 2048])
 @pytest.mark.parametrize("dtype_name", ["float32", "float16", "bfloat16"])
 def test_filtered_topk_varlen_odd_k(top_k, dtype_name):

@@ -139,10 +139,10 @@ class FilteredTopKKernelVarlen:
                                    histogram, so refinement operates consistently on
                                    the stored set.  Non-exact (may output fewer than
                                    top_k indices when the threshold bin is dense).  No
-                                   extra_buffer needed.  Requires
-                                   top_k <= filtered_topk_smem_input_size; larger
-                                   top_k is rejected at construction because too few
-                                   candidates could be retained to fill the output.
+                                   extra_buffer needed.  When rows can overflow the
+                                   buffer, requires top_k < filtered_topk_smem_input_size;
+                                   larger top_k is rejected at construction because too few
+                                   candidates could be retained to rank and fill the output.
                 "REREAD_ALWAYS" -- Skip SMEM collection entirely in the coarse pass;
                                    always perform a second GMEM scan to collect
                                    threshold-bin candidates.  Exact result.  No
@@ -254,12 +254,17 @@ class FilteredTopKKernelVarlen:
         # candidates. When top_k exceeds that, a dense threshold bin can leave
         # fewer than top_k valid candidates, and the unfilled s_indices tail
         # would be written back as undefined/duplicate indices (violating the
-        # no-duplicate contract). This configuration is under-determined, so
-        # reject it up front; use REREAD or GMEM_SPILL for larger top_k.
-        if overflow_policy == "TRUNCATE" and self.top_k > self.filtered_topk_smem_input_size:
+        # no-duplicate contract). The radix rounds also need more than top_k
+        # retained candidates to find a threshold bin, so a truncating buffer of
+        # exactly top_k returns garbage too. Reject both up front; use REREAD or
+        # GMEM_SPILL for larger top_k.
+        if overflow_policy == "TRUNCATE" and (
+            self.top_k > self.filtered_topk_smem_input_size
+            or (_needs_extra and self.top_k == self.filtered_topk_smem_input_size)
+        ):
             raise ValueError(
-                f"TRUNCATE overflow_policy requires top_k ({self.top_k}) <= "
-                f"filtered_topk_smem_input_size ({self.filtered_topk_smem_input_size}); "
+                f"TRUNCATE overflow_policy cannot rank top_k ({self.top_k}) out of "
+                f"filtered_topk_smem_input_size ({self.filtered_topk_smem_input_size}) candidates; "
                 "use REREAD or GMEM_SPILL for larger top_k."
             )
         self.enable_gmem_store = (overflow_policy == "GMEM_SPILL") and _needs_extra
