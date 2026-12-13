@@ -24,6 +24,7 @@ from cutlass.cute.typing import Pointer as CutePointer
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.distributed import atomicAdd
 
+from ....cute_dsl_utils import smem_optin_bytes
 from .block_scan import block_prefix_sum_kernel, fence_acq_rel_cta
 
 
@@ -120,6 +121,7 @@ class FilteredTopKKernelVarlen:
         num_threads_override: int = 0,
         cache_smem_values: bool = False,
         single_pass_multi_cta: bool = False,
+        key_cache_vectors: int = 0,
     ):
         """
         Args:
@@ -239,6 +241,9 @@ class FilteredTopKKernelVarlen:
             self.num_refine_rounds = 1
 
         self.cache_smem_values = cache_smem_values
+        # Vectors whose least coarse key the coarse histogram pass keeps in SMEM (0: none),
+        # so the filter pass loads only the vectors that reach the threshold bin.
+        self.key_cache_vectors = key_cache_vectors
 
         # num_threads_per_cta must be set before _compute_smem_input_size() since
         # _compute_smem_input_size_for_occupancy() uses it to derive num_warps.
@@ -266,9 +271,6 @@ class FilteredTopKKernelVarlen:
         # Subclasses set to True to subtract row_start from absolute indices before
         # writing output (used in prefill where row_start may be non-zero).
         self.subtract_row_start_on_output = False
-        # Vectors whose least coarse key the coarse histogram pass keeps in SMEM (0: none),
-        # so the filter pass loads only the vectors that reach the threshold bin.
-        self.key_cache_vectors = 0
 
     def _compute_smem_input_size(self) -> int:
         return self._compute_smem_input_size_for_occupancy(target_blocks_per_sm=1)
@@ -289,16 +291,11 @@ class FilteredTopKKernelVarlen:
           1 block/SM:  Uint16/nb=2→32768 Uint16/nb=1→65536
                        Uint32/nb=2→16384 Uint32/nb=1→32768
 
-        NOTE (large top_k): this budget only accounts for the s_input_idx
-        candidate buffer. The separate s_indices staging is sized to top_k
-        (top_k * idx_sz bytes) and stacks on top of the 128 KB reserved here,
-        without being subtracted from it. That extra term is negligible at
-        top_k<=2048 (4-8 KB) but grows to 32 KB (Uint16) / 64 KB (Uint32) at
-        the top_k=16384 limit, eroding the ~104 KB L1 assumption above (L1 can
-        drop to ~90 KB / ~60 KB respectively) and, together with s_input_val
-        when cache_smem_values=True, risks exceeding the 228 KB SMEM cap. If
-        large top_k is exercised in practice, subtract top_k * idx_sz from
-        input_idx_budget here so S leaves room for s_indices.
+        NOTE (large top_k): the 128 KB budget only covers the candidate buffers.
+        The s_indices staging (top_k * idx_sz bytes, up to 64 KB) stacks on top
+        of it and shrinks the L1 assumption above. S is additionally capped by
+        what the device's shared memory leaves after the kernel's other
+        allocations, which binds where that limit is small (e.g. SM120).
         """
         idx_sz = 2 if self.index_type == cutlass.Uint16 else 4
         if not self.cache_smem_values:
@@ -317,7 +314,13 @@ class FilteredTopKKernelVarlen:
             val_sz = self.ordered_type.width // 8  # fp32→Uint32=4B, fp16/bf16→Uint16=2B
             slot_sz = idx_sz + val_sz
             max_S = input_idx_budget // (self.num_buffer_smem_input_idx * slot_sz)
-        return min(max_S, self.max_num_cols)
+        # s_indices, the key cache, and less than 4 KB of histograms and scalar slots.
+        other_smem = self.top_k * idx_sz + self.key_cache_vectors + 4096
+        slot_sz = idx_sz + (self.ordered_type.width // 8 if self.cache_smem_values else 0)
+        device_max_S = (smem_optin_bytes() - other_smem) // (
+            self.num_buffer_smem_input_idx * slot_sz
+        )
+        return min(max_S, device_max_S, self.max_num_cols)
 
     @cute.jit
     def to_coarse_key(self, x):

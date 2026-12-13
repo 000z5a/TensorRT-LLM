@@ -1004,6 +1004,24 @@ def test_cute_dsl_topk_decode_high_and_odd_k(batch_size, index_topk, num_tokens)
 
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="CuTE DSL not available")
 @skip_pre_blackwell
+def test_cute_dsl_topk_decode_wide_tied_row():
+    """Ties across a wide row overflow the candidate buffer, whose size the device's SMEM caps."""
+    num_tokens, top_k = 65536, 2048
+    logits = torch.zeros((1, num_tokens), dtype=torch.float32, device="cuda")
+    logits[0, ::1024] = 1.0
+    seq_lens = torch.tensor([num_tokens], dtype=torch.int32, device="cuda")
+
+    indices = torch.ops.trtllm.cute_dsl_topk_decode_blackwell(
+        input_values=logits, seq_lens=seq_lens, top_k=top_k, next_n=1, num_copy_bits=256
+    )
+
+    selected = indices[0].long()
+    assert selected.unique().numel() == top_k
+    assert logits[0, selected].sum().item() == num_tokens // 1024
+
+
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="CuTE DSL not available")
+@skip_pre_blackwell
 @pytest.mark.parametrize("top_k", [1023, 2047, 2048])
 @pytest.mark.parametrize("dtype_name", ["float32", "float16", "bfloat16"])
 def test_filtered_topk_varlen_odd_k(top_k, dtype_name):
